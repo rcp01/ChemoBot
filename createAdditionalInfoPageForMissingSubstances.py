@@ -248,6 +248,7 @@ def update_wikipedia_page(site, results):
     match = re.search(r'(^.*?)(=+\s*Zusatzinformationen\s*=+)', content, re.DOTALL)
     pre_text = match.group(1).strip() if match else ""
     warning_entries = []
+    gen_type_warning_entries = []
     list_entries = {}
     last_links = 100000
     
@@ -371,7 +372,13 @@ def update_wikipedia_page(site, results):
             new_line = f"* {sum(data['links'])} ({linklist_list.rstrip("+")}) Link(s) {"" if template_links == 0 else f"(davon {template_links} aus Vorlagen) "}auf und [https://de.wikipedia.org/w/index.php?search=%22{data["substances"][0].replace(" ", "%20")}%22&ns0=1 {sum(data['searchcount'])}] Suchtreffer {wikidata_text} für {substance_list.rstrip("/")}, CAS:{cas_nr}\n"
         
         if warning:
-            warning_entries.append(new_line)
+            if any(
+                re.search(r'verdächtigen Typ: "(?:[^"]*, )*Gen(?:, [^"]*)?"', instance)
+                for instance in suspicious_instances
+            ):
+                gen_type_warning_entries.append(new_line)
+            else:
+                warning_entries.append(new_line)
         else:
             link_count = links if len(data["substances"]) == 1 else sum(data["links"])
             link_count -= template_links
@@ -383,9 +390,14 @@ def update_wikipedia_page(site, results):
     new_content = f"{pre_text}\n\n= Zusatzinformationen =\n"
 
     # Warnungen
+    if warning_entries or gen_type_warning_entries:
+        new_content += "\n== Warnungen ==\n"
     if warning_entries:
-        new_content += f"\n== Warnungen ({len(warning_entries)}) ==\n\n"
+        new_content += f"\n=== Sonstige Warnungen ({len(warning_entries)}) ===\n\n"
         new_content += "".join(warning_entries)
+    if gen_type_warning_entries:
+        new_content += f"\n=== Verdächtiger Typ: Gen (nicht in Whitelist) ({len(gen_type_warning_entries)}) ===\n\n"
+        new_content += "".join(gen_type_warning_entries)
 
     # Liste
     new_content += "\n== Liste ==\n"

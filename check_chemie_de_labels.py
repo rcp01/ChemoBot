@@ -45,6 +45,12 @@ BATCH_SIZE = 50
 # Wartezeit zwischen erfolgreichen Gruppenabfragen
 PAUSE_SECONDS = 1.0
 
+# Wartezeit zwischen Wikidata-Labelabfragen
+WIKIDATA_PAUSE_SECONDS = 8.0
+
+# Wartezeit zwischen Wikidata-Labeländerungen
+WIKIDATA_EDIT_PAUSE_SECONDS = 10.0
+
 # Wartezeiten bei fehlgeschlagenen API-Abfragen
 RETRY_WAIT_SECONDS = 60
 MAX_RETRIES = 5
@@ -92,6 +98,37 @@ def retry_after_seconds(value):
         return None
 
 
+def is_transient_wikidata_error(exc):
+    """Erkennt vorübergehende Wikidata-/Netzwerkfehler für Wiederholungen."""
+    if isinstance(exc, pywikibot.exceptions.MaxlagTimeoutError):
+        return True
+    if isinstance(exc, requests.exceptions.RequestException):
+        return True
+
+    text = f"{exc.__class__.__name__}: {exc}".casefold()
+    return bool(re.search(
+        r"(maxlag|connection (?:aborted|reset)|remote(?:ly)? disconnected|"
+        r"remote end closed|timed? ?out|timeout|server error|"
+        r"throttl|service unavailable|502|503|504)",
+        text,
+    ))
+
+
+def transient_retry_wait(attempt, exc):
+    """Berechnet eine begrenzte, exponentielle Wartezeit."""
+    if isinstance(exc, pywikibot.exceptions.OtherPageSaveError):
+        exc = exc.reason
+
+    text = str(exc)
+    lag_match = re.search(r"(?:lag|maxlag)[^0-9]*([0-9]+(?:\.[0-9]+)?)",
+                          text, re.IGNORECASE)
+    if lag_match:
+        lag = float(lag_match.group(1))
+        return max(30.0, lag + 5.0)
+
+    return min(300.0, RETRY_WAIT_SECONDS * (2 ** (attempt - 1)))
+
+
 def api_request(site, params):
     """
     Führt eine API-Anfrage mit Wiederholungen aus.
@@ -113,7 +150,10 @@ def api_request(site, params):
             last_error = exc
 
             if attempt < MAX_RETRIES:
-                wait = RETRY_WAIT_SECONDS * attempt
+                wait = min(
+                    300.0,
+                    RETRY_WAIT_SECONDS * (2 ** (attempt - 1)),
+                )
                 print(
                     f"API-Anfrage fehlgeschlagen "
                     f"(Versuch {attempt}/{MAX_RETRIES}): {exc}"
@@ -193,7 +233,10 @@ def wikidata_api_request(params):
                         f"(Versuch {attempt}/{MAX_RETRIES})."
                     )
                 else:
-                    wait = RETRY_WAIT_SECONDS * attempt
+                    wait = min(
+                        300.0,
+                        RETRY_WAIT_SECONDS * (2 ** (attempt - 1)),
+                    )
                 print(
                     f"Wikidata-API-Anfrage fehlgeschlagen "
                     f"(Versuch {attempt}/{MAX_RETRIES}): {exc}"
@@ -387,29 +430,36 @@ def add_missing_german_labels(site, missing_labels, label_candidates):
             break
         except KeyboardInterrupt:
             raise
-        except pywikibot.exceptions.MaxlagTimeoutError as exc:
-            if attempt == MAX_LABEL_EDIT_RETRIES:
+        except Exception as exc:
+            if not is_transient_wikidata_error(exc):
                 message = (
-                    "Wikidata-Repository konnte wegen Maxlag nach "
-                    f"{MAX_LABEL_EDIT_RETRIES} Versuchen nicht initialisiert "
+                    f"Wikidata-Repository konnte nicht initialisiert "
                     f"werden: {exc}"
                 )
                 errors.append(("Wikidata-Repository", message))
                 pywikibot.error(message)
                 return set(), 0, errors
 
-            wait = RETRY_WAIT_SECONDS * attempt
+            if attempt == MAX_LABEL_EDIT_RETRIES:
+                message = (
+                    "Wikidata-Repository konnte wegen eines vorübergehenden "
+                    f"Fehlers nach {MAX_LABEL_EDIT_RETRIES} Versuchen nicht "
+                    "initialisiert "
+                    f"werden: {exc}"
+                )
+                errors.append(("Wikidata-Repository", message))
+                pywikibot.error(message)
+                return set(), 0, errors
+
+            wait = transient_retry_wait(attempt, exc)
             print(
-                "Wikidata-Maxlag beim Initialisieren des Repositories; "
+                "Vorübergehender Fehler beim Initialisieren des "
+                "Wikidata-Repositories: "
+                f"{exc}; "
                 f"weiterer Versuch in {wait} Sekunden "
                 f"(Versuch {attempt + 1}/{MAX_LABEL_EDIT_RETRIES})."
             )
             time.sleep(wait)
-        except Exception as exc:
-            message = f"Wikidata-Repository konnte nicht initialisiert werden: {exc}"
-            errors.append(("Wikidata-Repository", message))
-            pywikibot.error(message)
-            return set(), 0, errors
 
     resolved_qids = set()
     labels_added = 0
@@ -443,26 +493,33 @@ def add_missing_german_labels(site, missing_labels, label_candidates):
 
             except KeyboardInterrupt:
                 raise
-            except pywikibot.exceptions.MaxlagTimeoutError as exc:
-                if attempt == MAX_LABEL_EDIT_RETRIES:
-                    message = (
-                        f"Maxlag: deutsches Label '{label}' konnte nach "
-                        f"{MAX_LABEL_EDIT_RETRIES} zusätzlichen Versuchen "
-                        f"nicht ergänzt werden: {exc}"
-                    )
-                    errors.append((f"Wikidata:{qid}", message))
-                    pywikibot.error(f"{qid}: {message}")
-                    break
-
-                wait = RETRY_WAIT_SECONDS * attempt
-                print(
-                    f"{index}/{len(labels_to_add)}: Wikidata-Maxlag bei "
-                    f"{qid}; weiterer Versuch in {wait} Sekunden "
-                    f"(Versuch {attempt + 1}/{MAX_LABEL_EDIT_RETRIES})."
-                )
-                time.sleep(wait)
-
             except Exception as exc:
+                maxlag_error = exc
+                if isinstance(exc, pywikibot.exceptions.OtherPageSaveError):
+                    maxlag_error = exc.reason
+
+                if is_transient_wikidata_error(maxlag_error):
+                    if attempt == MAX_LABEL_EDIT_RETRIES:
+                        message = (
+                            f"Vorübergehender Fehler: deutsches Label "
+                            f"'{label}' konnte nach "
+                            f"{MAX_LABEL_EDIT_RETRIES} Versuchen nicht "
+                            f"ergänzt werden: {exc}"
+                        )
+                        errors.append((f"Wikidata:{qid}", message))
+                        pywikibot.error(f"{qid}: {message}")
+                        break
+
+                    wait = transient_retry_wait(attempt, maxlag_error)
+                    print(
+                        f"{index}/{len(labels_to_add)}: Vorübergehender "
+                        f"Fehler bei {qid}: {exc}; weiterer Versuch in "
+                        f"{wait} Sekunden "
+                        f"(Versuch {attempt + 1}/{MAX_LABEL_EDIT_RETRIES})."
+                    )
+                    time.sleep(wait)
+                    continue
+
                 message = (
                     f"Deutsches Label '{label}' konnte nicht ergänzt werden: "
                     f"{exc}"
@@ -471,8 +528,8 @@ def add_missing_german_labels(site, missing_labels, label_candidates):
                 pywikibot.error(f"{qid}: {message}")
                 break
 
-        if PAUSE_SECONDS:
-            time.sleep(PAUSE_SECONDS)
+        if WIKIDATA_EDIT_PAUSE_SECONDS:
+            time.sleep(WIKIDATA_EDIT_PAUSE_SECONDS)
 
     return resolved_qids, labels_added, errors
 
@@ -573,8 +630,8 @@ def query_german_labels(qids):
             f"{len(unique_qids)} Objekten verarbeitet."
         )
 
-        if PAUSE_SECONDS:
-            time.sleep(PAUSE_SECONDS)
+        if WIKIDATA_PAUSE_SECONDS:
+            time.sleep(WIKIDATA_PAUSE_SECONDS)
 
     return labels_by_qid
 

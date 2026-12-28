@@ -25,6 +25,7 @@ Current scripts:
 * `checkPredatory.py`: Checks if sites link to predatory journals.
 * `checkPredatoryNames.py`: Checks if sites use predatory journal names as references.
 * `checkNameInBox.py`: Lists articles that have a special article name template but no entry for the name in the chemobox template.
+* `replaceCLInventoryWithEchaChem.py`: Replaces `CL Inventory` with `ECHA CHEM Selbsteinstufung` when the infobox ECHA-ID, ECHA name, and industry data match.
 * `correctAltSymbolsInProteinBox.py`: Corrects alternative symbols in protein box templates.
 
 Current scripts for management of missing substances:

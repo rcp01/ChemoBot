@@ -436,12 +436,11 @@ def classify_taxon(name: str, language: str = "de") -> Optional[tuple[str, Optio
 
     return None, None
     
-def update_wikipedia_page(site, rotlinks, last_page_name, reason):
+def update_wikipedia_page(site, rotlinks, last_page_name, reason, output_page_title=None):
 
     global pages_checked
 
-    page_title = "Wikipedia:Redaktion Chemie/Fehlende Substanzen/Neuzugänge"
-    #page_title = "Benutzer:ChemoBot/Tests/Neuzugänge"
+    page_title = output_page_title or "Wikipedia:Redaktion Chemie/Fehlende Substanzen/Neuzugänge"
     page = pywikibot.Page(site, page_title)
  
     print(f'Automatische Aktualisierung des Abschnitts "Rotlinks" (letzte analysierte Seite: {pages_checked}. {last_page_name}, Anzahl Rotlinks={len(rotlinks)})')
@@ -449,38 +448,38 @@ def update_wikipedia_page(site, rotlinks, last_page_name, reason):
     try:
         text = page.text
         section_pattern = r'(==+\s*Rotlinks\s*==+)(.*?)(?=\n==|\Z)'
-        match = re.search(section_pattern, text, re.DOTALL)
-        
-        if not match:
-            print("Abschnitt 'Rotlinks' nicht gefunden.")
-            return
-        
-        section_header, section_content = match.groups()
+        section_match = re.search(section_pattern, text, re.DOTALL)
+
+        if not section_match:
+            print("Abschnitt 'Rotlinks' nicht gefunden. Erstelle neuen Abschnitt.")
+            section_header = "== Rotlinks ==\n"
+            section_content = ""
+            if not text.endswith("\n"):
+                text += "\n"
+            text += section_header
+        else:
+            section_header, section_content = section_match.groups()
+
         new_section_content = "\nAktuelle Rotlinks im Bereich Chemie, die nicht auf [[Wikipedia:Redaktion Chemie/Fehlende Substanzen]] und nicht in der [[Wikipedia:Redaktion Chemie/Fehlende Substanzen/Ausschlussliste]] bzw. [[Wikipedia:Redaktion Chemie/Fehlende Substanzen/Varianten]] genannt sind:\n\n"
         new_section_content += "Format ist <Rotlinklemmaname> >> <von Seiten verlinkt> >> <CAS-Nummer>, <wikidata eintrag> >> Abkürzung Kategorie\n"
 
         print(f"Number of Redlinks = {len(sorted(rotlinks.keys()))}")
 
         for red_link in sorted(rotlinks.keys()):
-
             red_link = red_link.strip()
             pages = ", ".join(sorted(rotlinks[red_link]))
             addon = ""
             addon2 = ""
-            
-            # search old redlink with cas/wikidata and abbr. if it is known
+
             escaped = re.escape(f'[[{red_link}]]')
             pattern = rf'\* {escaped}\s*>>.*?>>\s*(.*?)\s*>>\s*([A-Za-z]+)?\s*'
-            match = re.search(pattern, section_content)
-                                
-            if match:
-                # preserve old
-                if match.group(1) != None and match.group(1).strip() != "":
-                    addon = match.group(1).strip()
-                if match.group(2) != None and match.group(2).strip() != "":
-                    addon2 = match.group(2).strip()
+            redlink_match = re.search(pattern, section_content)
+            if redlink_match:
+                if redlink_match.group(1) != None and redlink_match.group(1).strip() != "":
+                    addon = redlink_match.group(1).strip()
+                if redlink_match.group(2) != None and redlink_match.group(2).strip() != "":
+                    addon2 = redlink_match.group(2).strip()
             else:
-                # new entry, try to guess entries
                 cas = search_cas_number(red_link)
                 if (cas != ""):
                     wikidata = search_wikidata_number(cas)
@@ -499,8 +498,11 @@ def update_wikipedia_page(site, rotlinks, last_page_name, reason):
             new_line = f"* [[{red_link}]] >> {pages} >> {addon} >>{addon2}\n"
             new_section_content += new_line
 
-        new_text = text.replace(section_content, new_section_content)
-        
+        if section_match:
+            new_text = text[:section_match.start(2)] + new_section_content + text[section_match.end(2):]
+        else:
+            new_text = text + new_section_content
+
         if new_text != text:
             page.text = new_text
             page.save(f'Automatische Aktualisierung des Abschnitts "Rotlinks" (letzte analysierte Seite: {pages_checked}. {last_page_name}, Anzahl Rotlinks={len(rotlinks)}, Art={reason})')
@@ -994,6 +996,48 @@ def process_current_list(site, missing_substances_list, ignore_list, exclusion_l
         last_page = page.title()
 
     return last_page
+
+
+def process_single_page(page_title, site, missing_substances_list, ignore_list, exclusion_list, intermediate_list):
+    """Analysiert genau eine Seite auf Rotlinks."""
+
+    global pages_checked, rotlinks
+
+    page = pywikibot.Page(site, page_title)
+    print(f"Analysiere Einzelseite: {page_title}")
+
+    if not page.exists():
+        print(f"Seite '{page_title}' existiert nicht.")
+        return page_title
+
+    if page.isRedirectPage():
+        print(f"Seite '{page_title}' ist eine Weiterleitung und wird übersprungen.")
+        return page_title
+
+    if page.title() in exclusion_list:
+        print(f"Seite '{page_title}' steht auf der Ausschlussliste und wird übersprungen.")
+        return page_title
+
+    pages_checked += 1
+    redlink_count = 0
+
+    try:
+        red_links = find_red_links(page)
+        for red_link in red_links:
+            if red_link not in missing_substances_list:
+                if red_link not in ignore_list and red_link not in intermediate_list:
+                    if red_link not in rotlinks:
+                        rotlinks[red_link] = []
+                        redlink_count += 1
+                    title = "[[" + page.title() + "]]"
+                    if title not in rotlinks[red_link]:
+                        rotlinks[red_link].append(title)
+        print(f"{pages_checked}. Anzahl gefundener Rotlinks: {redlink_count}, Seite: {page.title()}")
+    except Exception as e:
+        traceback.print_exc()
+        print(f"Fehler beim Verarbeiten der Seite {page.title()}: {e}")
+
+    return page.title()
     
 if __name__ == "__main__":
 
@@ -1013,12 +1057,28 @@ if __name__ == "__main__":
         help="Neue, geänderte und bereits gelistete Artikel aktualisieren"
     )
 
+    parser.add_argument(
+        "--page",
+        type=str,
+        help="Eine einzelne Seite, die auf Rotlinks geprüft wird. Ausgabe dann nach Benutzer:Rjh/Test3, falls kein output_page angegeben ist."
+    )
+
+    parser.add_argument(
+        "--output_page",
+        type=str,
+        help="Die Ausgabeseite für die Rotlinks, z.B. Benutzer:Rjh/Test3. Standard ist Wikipedia:Redaktion Chemie/Fehlende Substanzen/Neuzugänge."
+    )
+
     # Argumente parsen
     args = parser.parse_args()
 
     # Beispiel-Logik
     if args.only_update_list and args.update_new_and_changed_and_listed:
         print("Beide Flags sind gesetzt – das wird nicht unterstützt.")
+        exit(1)
+
+    if args.page and (args.only_update_list or args.update_new_and_changed_and_listed):
+        print("Die Option --page kann nicht zusammen mit --only_update_list oder --update_new_and_changed_and_listed verwendet werden.")
         exit(1)
 
     start_time = time.time()
@@ -1045,22 +1105,29 @@ if __name__ == "__main__":
     exclusion_category_names = []
     last_page_name = ""
     
+    output_page_title = args.output_page or "Wikipedia:Redaktion Chemie/Fehlende Substanzen/Neuzugänge"
+    if args.page and not args.output_page:
+        output_page_title = "Benutzer:Rjh/Test3"
+
     # Prüfen, welche Flags gesetzt wurden
-    if args.only_update_list:
+    if args.page:
+        reason = f"Einzelseite {args.page}"
+        last_page_name = process_single_page(args.page, site, missing_substances_list, ignore_list, exclusion_list, intermediate_list)
+    elif args.only_update_list:
         print("Nur die Liste wird aktualisiert.")
         reason = "geänderte Artikel aus Neuzugänge"
-        last_page_name= process_current_list(site, missing_substances_list, ignore_list, exclusion_list, intermediate_list)
+        last_page_name = process_current_list(site, missing_substances_list, ignore_list, exclusion_list, intermediate_list)
     elif args.update_new_and_changed_and_listed:
         reason = "geänderte Artikel aus Neuzugänge und Chemie Kategorie"
         print("Neue, geänderte und gelistete Artikel werden aktualisiert.")
-        last_page_name= process_current_new(category_names, exclusion_category_names, site, missing_substances_list, ignore_list, exclusion_list, intermediate_list)
+        last_page_name = process_current_new(category_names, exclusion_category_names, site, missing_substances_list, ignore_list, exclusion_list, intermediate_list)
     else:
         # Analyse starten
         reason = "Artikel in Chemie-Kategorie"
-        last_page_name= process_category(category_names, exclusion_category_names, site, missing_substances_list, ignore_list, exclusion_list, intermediate_list)
+        last_page_name = process_category(category_names, exclusion_category_names, site, missing_substances_list, ignore_list, exclusion_list, intermediate_list)
     
     # Rotlinks speichern
-    update_wikipedia_page(site, rotlinks, last_page_name, reason)
+    update_wikipedia_page(site, rotlinks, last_page_name, reason, output_page_title)
 
     #save_red_links_to_file("rotlinks.txt", rotlinks, last_page_name)
 

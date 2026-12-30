@@ -1,3 +1,4 @@
+import json
 import pywikibot
 import re
 import time
@@ -39,6 +40,15 @@ def load_cas_numbers(filename, unique=True):
     return ret
 
 
+def _timed_call(timings, label, operation, *args, **kwargs):
+    started = time.perf_counter()
+    try:
+        return operation(*args, **kwargs)
+    finally:
+        calls, elapsed = timings.get(label, (0, 0.0))
+        timings[label] = (calls + 1, elapsed + time.perf_counter() - started)
+
+
 def get_missing_substances(site, page_title):
     """Extrahiert die Liste der fehlenden Substanzen von der Wikipedia-Seite."""
     page = pywikibot.Page(site, page_title)
@@ -59,39 +69,62 @@ def get_missing_substances(site, page_title):
     # Einträge ohne Klammer
     matches = re.findall(r'\[\[([^|\]]+)[^\]]*\]\] -', content)
     for name in matches:
-        cas_match = re.search(r'\d+-\d+-\d', bracket_content)
-        cas_nr = cas_match.group(1) if cas_match else unknown_cas
-        substances.append((name, unknown_wikidata, cas_nr))
+        substances.append((name, unknown_wikidata, unknown_cas))
     # print(substances)
     return substances
 
 def get_qids_by_cas(repo, cas_number, retries=10, delay=5):
-    sparql = f"""
-    SELECT ?item WHERE {{
-      ?item wdt:P231 "{cas_number}".
-    }}
-    """
+    if cas_number == unknown_cas:
+        return []
 
-    for attempt in range(1, retries + 1):
-        try:
-            return sorted([
-                item.id
-                for item in pagegenerators.WikidataSPARQLPageGenerator(
-                    sparql, site=repo
+    return get_qids_by_cas_batch(
+        repo, [cas_number], retries=retries, delay=delay
+    )[cas_number]
+
+
+def get_qids_by_cas_batch(repo, cas_numbers, batch_size=50, retries=10, delay=5, timings=None):
+    cas_numbers = sorted({cas_number for cas_number in cas_numbers if cas_number != unknown_cas})
+    qids_by_cas = {cas_number: set() for cas_number in cas_numbers}
+    if not cas_numbers:
+        return {}
+
+    sparql_query = SparqlQuery(repo=repo)
+
+    for offset in range(0, len(cas_numbers), batch_size):
+        batch = cas_numbers[offset:offset + batch_size]
+        cas_values = " ".join(json.dumps(cas_number) for cas_number in batch)
+        sparql = f"""
+        SELECT ?cas ?item WHERE {{
+          VALUES ?cas {{ {cas_values} }}
+          ?item wdt:P231 ?cas.
+        }}
+        """
+
+        for attempt in range(1, retries + 1):
+            try:
+                if timings is None:
+                    rows = sparql_query.select(sparql)
+                else:
+                    rows = _timed_call(
+                        timings, "CAS-SPARQL-Batch", sparql_query.select, sparql
+                    )
+                if rows is None:
+                    raise RuntimeError("SPARQL lieferte keine Ergebnisstruktur zurück")
+
+                for row in rows:
+                    qids_by_cas[row["cas"]].add(row["item"].rsplit("/", 1)[-1])
+                break
+            except Exception as e:
+                if attempt >= retries:
+                    raise  # letzte Exception weiterreichen
+
+                pywikibot.warning(
+                    f"SPARQL-Batch für CAS {batch[0]} bis {batch[-1]} "
+                    f"fehlgeschlagen (Versuch {attempt}/{retries}): {e}"
                 )
-            ])
-        except Exception as e:
-            if attempt >= retries:
-                raise  # letzte Exception weiterreichen
+                time.sleep(delay * attempt)
 
-            pywikibot.warning(
-                f"SPARQL fehlgeschlagen für CAS {cas_number} "
-                f"(Versuch {attempt}/{retries}): {e}"
-            )
-            time.sleep(delay*attempt)
-
-    print(f"max attempts reached for {cas_number}")
-    return []  # wird praktisch nie erreicht
+    return {cas_number: sorted(qids) for cas_number, qids in qids_by_cas.items()}
 
 
 def getWikidataItem(repo, wikidata_id, max_retries=3, wait_seconds=60):
@@ -115,11 +148,30 @@ def getWikidataItem(repo, wikidata_id, max_retries=3, wait_seconds=60):
             else:
                 print(f"Endgültig fehlgeschlagen: {wikidata_id}")
                 return None
+
+
+def preload_wikidata_items(repo, wikidata_ids, timings):
+    wikidata_ids = sorted(set(wikidata_ids))
+    preloaded_items = {}
+    batch_size = 50
+
+    for offset in range(0, len(wikidata_ids), batch_size):
+        batch = wikidata_ids[offset:offset + batch_size]
+        item_pages = [pywikibot.ItemPage(repo, wikidata_id) for wikidata_id in batch]
+        items = _timed_call(
+            timings,
+            "Wikidata-Elemente-Batch laden",
+            list,
+            repo.preload_entities(item_pages, groupsize=batch_size),
+        )
+        preloaded_items.update({item.id: item for item in items})
+
+    return preloaded_items
             
 def count_incoming_links(site, title):
     """Zählt die Anzahl der eingehenden Links auf eine Seite in der Wikipedia."""
     page = pywikibot.Page(site, title)
-    return len(list(page.backlinks(namespaces=[0])))  # Nur Artikel-Namensraum
+    return sum(1 for _ in page.backlinks(namespaces=[0]))  # Nur Artikel-Namensraum
 
 def count_links_via_templates(site, target_title, namespaces=[0]):
     """
@@ -135,7 +187,11 @@ def count_links_via_templates(site, target_title, namespaces=[0]):
         dict: {"direct": int, "template": int, "total": int}
     """
     target_page = pywikibot.Page(site, target_title)
-    refs = list(target_page.getReferences(only_template_inclusion=False, namespaces=namespaces))
+    refs = target_page.getReferences(
+        only_template_inclusion=False,
+        namespaces=namespaces,
+        content=True,
+    )
 
     direct_count = 0
     template_count = 0
@@ -145,6 +201,14 @@ def count_links_via_templates(site, target_title, namespaces=[0]):
             # Roh-Wikitext
             raw = page.text
             wikicode_raw = mwparserfromhell.parse(raw)
+
+            if any(
+                str(link.title) == target_title
+                for link in wikicode_raw.filter_wikilinks(recursive=False)
+            ):
+                direct_count += 1
+                continue
+
             raw_links = {str(link.title) for link in wikicode_raw.filter_wikilinks()}
 
             # Expandierter Text (inkl. Vorlagen)
@@ -154,9 +218,7 @@ def count_links_via_templates(site, target_title, namespaces=[0]):
 
             # Entscheidung: direkt oder via Vorlage?
             if target_title in expanded_links:
-                if target_title in raw_links:
-                    direct_count += 1
-                else:
+                if target_title not in raw_links:
                     template_count += 1
 
         except Exception as e:
@@ -233,10 +295,36 @@ def get_cas_rejection_reason(qid):
         return ""
     
     
+def _preload_update_pages(site, results):
+    pages_by_title = {}
+    pages_by_canonical_title = {}
+
+    for data in results.values():
+        titles = list(data["substances"])
+        if data["has_german"]:
+            titles.append(data["german_name"])
+
+        for title in titles:
+            if title in pages_by_title:
+                continue
+
+            page = pywikibot.Page(site, title)
+            canonical_title = page.title(with_section=False)
+            if canonical_title not in pages_by_canonical_title:
+                pages_by_canonical_title[canonical_title] = page
+            pages_by_title[title] = pages_by_canonical_title[canonical_title]
+
+    for _ in site.preloadpages(pages_by_canonical_title.values(), content=False):
+        pass
+
+    return pages_by_title
+
+
 def update_wikipedia_page(site, results):
     page = pywikibot.Page(site, "Wikipedia:Redaktion Chemie/Fehlende Substanzen/Zusatzinformationen")
     # page = pywikibot.Page(site, "Benutzer:ChemoBot/Tests/Zusatzinformationen")
-    content = page.text
+    timings = {}
+    content = _timed_call(timings, "Zusatzseite laden", lambda: page.text)
     
     counter = 1
     
@@ -251,14 +339,18 @@ def update_wikipedia_page(site, results):
     gen_type_warning_entries = []
     list_entries = {}
     last_links = 100000
+    update_pages = _timed_call(
+        timings, "Substanzseiten vorladen", _preload_update_pages, site, results
+    )
     
+    entries_started = time.perf_counter()
     for wikidata, data in results.items():
         warning = False
         german_text = ""
         fetch_failed = data.get("fetch_failed", False)
         if data["has_german"]:
             warning = True
-            page2 = pywikibot.Page(site, data["german_name"])
+            page2 = update_pages[data["german_name"]]
             if page2.isRedirectPage():
                 german_text = f"(dabei auch anderer Artikel [[{data["german_name"]}]] (Weiterleitung auf [[{page2.getRedirectTarget().title()}]]) in Deutsch) "
             else:
@@ -347,7 +439,7 @@ def update_wikipedia_page(site, results):
             links = data['links'][0]
             template_links = data['template_links'][0]
             searchcount = data['searchcount'][0]
-            page2 = pywikibot.Page(site, substance)
+            page2 = update_pages[substance]
                                    
             if page2.exists() and page2.isRedirectPage():
                 new_line = f"* [[Spezial:Linkliste/{substance}|{links}]] Link(s) {"" if template_links == 0 else f"(davon {template_links} aus Vorlagen) "}auf und [https://de.wikipedia.org/w/index.php?search=%22{substance.replace(" ", "%20")}%22&ns0=1 {searchcount}] Suchtreffer {wikidata_text} für [[{substance}]] (Weiterleitung auf [[{page2.getRedirectTarget().title()}]]), CAS:{cas_nr}\n"            
@@ -359,7 +451,7 @@ def update_wikipedia_page(site, results):
             linklist_list = ""
             count = 0
             for s in data["substances"]:
-                page2 = pywikibot.Page(site, s)
+                page2 = update_pages[s]
                 if page2.exists() and page2.isRedirectPage():
                     substance_list += f"[[{s}]] (Weiterleitung auf [[{page2.getRedirectTarget().title()}]])/"                
                 else:
@@ -396,7 +488,7 @@ def update_wikipedia_page(site, results):
         new_content += f"\n=== Sonstige Warnungen ({len(warning_entries)}) ===\n\n"
         new_content += "".join(warning_entries)
     if gen_type_warning_entries:
-        new_content += f"\n=== Verdächtiger Typ: Gen (nicht in Whitelist) ({len(gen_type_warning_entries)}) ===\n\n"
+        new_content += f"\n=== Verdächtiger Typ: Gen ({len(gen_type_warning_entries)}) ===\n\n"
         new_content += "".join(gen_type_warning_entries)
 
     # Liste
@@ -411,9 +503,21 @@ def update_wikipedia_page(site, results):
         for line in entries:
             new_content += line
 
+    timings["Wikitext erzeugen"] = (1, time.perf_counter() - entries_started)
     page.text = new_content
     #print(new_content)
-    page.save(summary=f"Automatische Aktualisierung der Zusatzinformationen für {len(results)} Seiten")
+    _timed_call(
+        timings,
+        "Zusatzseite speichern",
+        page.save,
+        summary=f"Automatische Aktualisierung der Zusatzinformationen für {len(results)} Seiten",
+    )
+
+    print("\nLaufzeiten der Zusatzseite:")
+    for label, timing in sorted(
+        timings.items(), key=lambda item: item[1][1], reverse=True
+    ):
+        print(f"  {label}: {timing[1]:.1f}s")
 
 
 def human_readable_time_difference(start_time, end_time):
@@ -530,34 +634,86 @@ def get_infos_for_substances_test(site, substances):
 
     return results
 
-def get_suspicious_instance_of_item(item):
+def get_suspicious_instance_of_item(item, instance_type_cache=None):
     """
     Prüft die P31-Einträge eines Wikidata-Items.
     Gibt einen Text zurück, wenn keiner der P31-Werte in der Whitelist ist.
     """
-    whitelist = ["Q917125", "Q159226","Q119896085", "Q718074", "Q12140", "Q1069267", "Q1200715","Q8047", 
-    "Q67015883","Q1259977","Q1075", "Q169336", "Q55640599", "Q15711994","Q84467700", 
-    "Q59199015","Q56256173","Q56256178","Q60280","Q37756", "Q2030064", "Q161179","Q81163", 
-    "Q409766","Q134219", "Q8054", "Q898273", "Q417841","Q81505329","Q7251477","Q208467", 
-    "Q924146", "Q12370", "Q2286901","Q12870","Q17339814","Q47154513", "Q6714735", "Q2585617", 
-    "Q43460564","Q11173", "Q79529", "Q22683747","Q113145171","Q119892838","Q78155096", "Q170409", 
-    "Q55662456", "Q67101749", "Q741844", "Q10400865","Q2468248","Q3965272", "Q2330866","Q78782478", 
-    "Q67101072",
-    "Q141501897",  # type of chemical group
-    "Q141501962",  # class of chemical groups
-    "Q74892521",   # imprecise class of chemical entities
-    "Q422248",     # monoclonal antibody
-    "Q447725",     # aluminium alloy
-    "Q907347",     # ferroalloy
-    "Q609809",     # protein isoform
-    "Q68461428",   # transmembrane transport protein superfamily
-    "Q911922",     # colourant
-    "Q1936581",    # mineral group
-    "Q1962961",    # analytical reagent (Nachweisreagenz)
+    whitelist = [
+        "Q917125",  # alkenyl group
+        "Q159226",  # alkyne
+        "Q119896085",  # type of polymer
+        "Q718074",  # aryl
+        "Q12140",  # medication
+        "Q1069267",  # chemical product
+        "Q1200715",  # designer drug
+        "Q8047",  # enzyme
+        "Q67015883",  # group or class of enzymes
+        "Q1259977",  # extract
+        "Q1075",  # color
+        "Q169336",  # mixture
+        "Q55640599",  # group of chemical entities
+        "Q15711994",  # group of isomeric entities
+        "Q84467700",  # group or class of proteins
+        "Q59199015",  # group of stereoisomers
+        "Q56256173",  # class of chemical entities with similar applications or functions
+        "Q56256178",  # class of chemical entities with similar source or occurrence
+        "Q60280",  # fuel dye
+        "Q37756",  # alloy
+        "Q2030064",  # organyl group
+        "Q161179",  # pigment
+        "Q81163",  # polymer
+        "Q409766",  # polyphosphazene
+        "Q134219",  # polysaccharide
+        "Q8054",  # protein
+        "Q898273",  # protein domain
+        "Q417841",  # protein family
+        "Q81505329",  # protein family associated with domain
+        "Q7251477",  # protein superfamily
+        "Q208467",  # signaling receptor
+        "Q924146",  # rodenticide
+        "Q12370",  # salt
+        "Q2286901",  # silyl protecting group
+        "Q12870",  # explosive chemicals
+        "Q17339814",  # class of chemical substances
+        "Q47154513",  # structural class of chemical entities
+        "Q6714735",  # synthetic rubber
+        "Q2585617",  # drug class
+        "Q43460564",  # chemical entity
+        "Q11173",  # chemical compound
+        "Q79529",  # chemical substance
+        "Q22683747",  # chloropolymer
+        "Q113145171",  # type of chemical entity
+        "Q119892838",  # type of mixture of chemical entities
+        "Q78155096",  # family of protein complexes
+        "Q170409",  # functional group
+        "Q55662456",  # group of ortho, meta, para isomers
+        "Q67101749",  # group or class of transmembrane transport proteins
+        "Q741844",  # homologous series
+        "Q10400865",  # hydrocarbyl group
+        "Q2468248",  # inorganic polymer
+        "Q3965272",  # mineral subclass
+        "Q2330866",  # organocobalt compound
+        "Q78782478",  # protein fragment
+        "Q67101072",  # transport protein family
+        "Q141501897",  # type of chemical group
+        "Q141501962",  # class of chemical groups
+        "Q74892521",  # imprecise class of chemical entities
+        "Q422248",  # monoclonal antibody
+        "Q447725",  # aluminium alloy
+        "Q907347",  # ferroalloy
+        "Q609809",  # protein isoform
+        "Q68461428",  # transmembrane transport protein superfamily
+        "Q911922",  # colourant
+        "Q1936581",  # mineral group
+        "Q1962961",  # analytical reagent (Nachweisreagenz)
     ]
     
     if not item:
         return ""
+
+    if instance_type_cache is None:
+        instance_type_cache = {}
 
     if "P31" not in item.claims:
         return f", für ({item.id}) ist kein Typ im Wikidata Element angegeben"
@@ -567,6 +723,13 @@ def get_suspicious_instance_of_item(item):
     for claim in item.claims["P31"]:
 
         target = claim.getTarget()
+        original_target_id = target.id
+        if original_target_id in instance_type_cache:
+            target_label = instance_type_cache[original_target_id]
+            if target_label is None:
+                return ""
+            found_instances.append(target_label)
+            continue
 
         try:
             if target.isRedirectPage():
@@ -576,10 +739,14 @@ def get_suspicious_instance_of_item(item):
             return ""
 
         if target.id in whitelist:
+            instance_type_cache[original_target_id] = None
+            instance_type_cache[target.id] = None
             return ""   # alles ok → keine Ausgabe
 
         target.get()
         target_label = target.labels.get("de") or target.labels.get("en") or target.id
+        instance_type_cache[original_target_id] = target_label
+        instance_type_cache[target.id] = target_label
         found_instances.append(target_label)
 
 
@@ -591,19 +758,48 @@ def get_suspicious_instance_of_item(item):
 def get_infos_for_substances(site, substances):
     results = defaultdict(lambda: {"substances": [], "links": [], "template_links": [], "searchcount": [], "has_german": False, "german_name": "", "langs": -1, "cas_nr" : "", "suspicious_instances": [], "fetch_failed": False})
     repo = site.data_repository()  # Daten-Repository für Wikidata
+    timings = {}
+    substances = list(substances)
+    qids_by_cas = get_qids_by_cas_batch(
+        repo,
+        (cas_nr for _, _, cas_nr in substances),
+        batch_size=10,
+        timings=timings,
+    )
+    preloaded_items = preload_wikidata_items(
+        repo,
+        (wikidata_id for _, wikidata_id, _ in substances if wikidata_id != unknown_wikidata),
+        timings,
+    )
+    items_by_qid = {}
+    suspicious_instances_by_qid = {}
+    instance_type_cache = {}
+    cache_hits = {"CAS-SPARQL": 0, "Wikidata-Element": 0, "Wikidata-Typ": 0}
+    seen_cas_numbers = set()
+    unknown_cas_skipped = 0
     
     count = 0
     print("Get information for pages ...")
     for count, (name, wikidata_id, cas_nr) in enumerate(substances, start=1):
         
-        qids = get_qids_by_cas(repo, cas_nr)
+        if cas_nr == unknown_cas:
+            qids = []
+            unknown_cas_skipped += 1
+        else:
+            qids = qids_by_cas[cas_nr].copy()
+            if cas_nr in seen_cas_numbers:
+                cache_hits["CAS-SPARQL"] += 1
+            else:
+                seen_cas_numbers.add(cas_nr)
 
-        searchcount = getSearchCount(site, name)
+        searchcount = _timed_call(timings, "Wikipedia-Suche", getSearchCount, site, name)
         
         if wikidata_id == unknown_wikidata:
-            incoming_links = count_incoming_links(site, name)
+            incoming_links = _timed_call(timings, "Backlink-Zählung", count_incoming_links, site, name)
             if (incoming_links > 3):
-                incoming_links_templates = count_links_via_templates(site, name)["template"]
+                incoming_links_templates = _timed_call(
+                    timings, "Vorlagenanalyse", count_links_via_templates, site, name
+                )["template"]
             else:
                 incoming_links_templates = 0
                 
@@ -622,12 +818,25 @@ def get_infos_for_substances(site, substances):
             results[name]["fetch_failed"] = False
         
         else:
-            incoming_links = count_incoming_links(site, name)
+            incoming_links = _timed_call(timings, "Backlink-Zählung", count_incoming_links, site, name)
             if (incoming_links > 3):
-                incoming_links_templates = count_links_via_templates(site, name)["template"]
+                incoming_links_templates = _timed_call(
+                    timings, "Vorlagenanalyse", count_links_via_templates, site, name
+                )["template"]
             else:
                 incoming_links_templates = 0
-            item = getWikidataItem(repo, wikidata_id)
+            if wikidata_id in items_by_qid:
+                item = items_by_qid[wikidata_id]
+                cache_hits["Wikidata-Element"] += 1
+            else:
+                item = preloaded_items.get(wikidata_id)
+                if item is None or item.isRedirectPage():
+                    item = _timed_call(
+                        timings, "Wikidata-Element laden", getWikidataItem, repo, wikidata_id
+                    )
+                if item:
+                    items_by_qid[wikidata_id] = item
+                    items_by_qid[item.id] = item
             cas_numbers = []
             fetch_failed = False
             if item:
@@ -639,7 +848,19 @@ def get_infos_for_substances(site, substances):
             result = has_german_wikipedia_link(site, item)
             language_count = count_wikipedia_languages(site, item) if item else 0
             
-            suspicious_instance_text = get_suspicious_instance_of_item(item)
+            if item and item.id in suspicious_instances_by_qid:
+                suspicious_instance_text = suspicious_instances_by_qid[item.id]
+                cache_hits["Wikidata-Typ"] += 1
+            else:
+                suspicious_instance_text = _timed_call(
+                    timings,
+                    "Wikidata-Typ prüfen",
+                    get_suspicious_instance_of_item,
+                    item,
+                    instance_type_cache,
+                )
+                if item:
+                    suspicious_instances_by_qid[item.id] = suspicious_instance_text
             
             print(f"{count}/{len(substances)} {name}: {incoming_links} Links, aus Vorlagen {incoming_links_templates}, Suchtreffer: {searchcount}, Deutscher Artikel: {result["has_german_wikipedia_link"]}, Sprachen: {language_count}, cas: {cas_nr}, cas_nrs: {cas_numbers} ({cas_nr not in cas_numbers}), qids: {qids}{suspicious_instance_text}")
             
@@ -662,35 +883,64 @@ def get_infos_for_substances(site, substances):
         
         # if (count >= 100):
         #    break
+
+    print("\nLaufzeiten der Abfragen:")
+    for label, (calls, elapsed) in sorted(
+        timings.items(), key=lambda item: item[1][1], reverse=True
+    ):
+        print(f"  {label}: {elapsed:.1f}s ({calls} Aufrufe)")
+    print(
+        "  Cache-Treffer: "
+        f"CAS {cache_hits['CAS-SPARQL']}, "
+        f"Wikidata-Elemente {cache_hits['Wikidata-Element']}, "
+        f"Wikidata-Typen {cache_hits['Wikidata-Typ']}; "
+        f"CAS ohne Nummer übersprungen: {unknown_cas_skipped}"
+    )
+
     return results
 
 def main():
-    zeitanfang = time.time()	
+    zeitanfang = time.perf_counter()
+    phase_timings = {}
     print("Start ...")
     site = pywikibot.Site('de', 'wikipedia')
     
     page_title = "Wikipedia:Redaktion Chemie/Fehlende Substanzen"
     
     print("Get missing substances ...")
-    substances = get_missing_substances(site, page_title)
+    substances = _timed_call(
+        phase_timings, "Fehlende Substanzen laden", get_missing_substances, site, page_title
+    )
     
-    results = get_infos_for_substances(site, substances)
+    results = _timed_call(
+        phase_timings, "Wikipedia-/Wikidata-Daten sammeln", get_infos_for_substances, site, substances
+    )
     #results = get_infos_for_substances_test(site, substances)
     
     print("Sorting results ...")
+    sort_started = time.perf_counter()
     sorted_results = dict(sorted(results.items(), key=lambda x: (
-        not x[1]["has_german"], 
-        x[1]["langs"] != -1, 
-        -(sum(x[1]["links"]) - sum(x[1]["template_links"])), 
-        -x[1]["langs"], 
-        -sum(x[1]["searchcount"]), 
+        not x[1]["has_german"],
+        x[1]["langs"] != -1,
+        -(sum(x[1]["links"]) - sum(x[1]["template_links"])),
+        -x[1]["langs"],
+        -sum(x[1]["searchcount"]),
         x[1]["substances"][0].lower() if x[1]["substances"] else ""
     )))
+    phase_timings["Ergebnisse sortieren"] = (
+        1, time.perf_counter() - sort_started
+    )
 
     print("Update page ...")
-    update_wikipedia_page(site, sorted_results)
+    _timed_call(
+        phase_timings, "Zusatzseite aktualisieren", update_wikipedia_page, site, sorted_results
+    )
 
-    print("\nLaufzeit: ",human_readable_time_difference(zeitanfang, time.time()))
+    print("\nLaufzeiten der Hauptphasen:")
+    for label, timing in phase_timings.items():
+        print(f"  {label}: {timing[1]:.1f}s")
+
+    print("\nLaufzeit: ",human_readable_time_difference(zeitanfang, time.perf_counter()))
 
 if __name__ == "__main__":
     main()
